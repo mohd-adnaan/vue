@@ -24,6 +24,7 @@ class HybridVisionManager: NSObject, ARSessionDelegate, ObservableObject, AVSpee
     @Published var currentMode: AppMode = .detection
     @Published var isListening: Bool = false
     @Published var spokenText: String = ""
+    @Published var quotaStatus: String = ""
     
     let state = VueState()
     private let geminiAPI: GeminiAPI
@@ -38,16 +39,32 @@ class HybridVisionManager: NSObject, ARSessionDelegate, ObservableObject, AVSpee
     // THROTTLING & FLAGS
     private var isGeminiProcessing = false
     private var isYoloProcessing = false
+    private var lastGeminiCallTime: Date?
+    private let minimumGeminiInterval: TimeInterval = 5.0
+    
+    // FIX: Frame processing throttling to prevent retention
+    private var lastYoloProcessTime: Date?
+    private let minimumYoloInterval: TimeInterval = 0.5 // Process max 2 frames/second
+    
+    // MARK: - Static method to load API key
+    static func loadAPIKey() -> String {
+        guard let path = Bundle.main.path(forResource: "Config", ofType: "plist"),
+              let config = NSDictionary(contentsOfFile: path),
+              let apiKey = config["GEMINI_API_KEY"] as? String else {
+            fatalError("Config.plist not found or API key missing")
+        }
+        return apiKey
+    }
     
     override init() {
         self.arSession = ARSession()
-        // Replace with your actual key
-        self.geminiAPI = GeminiAPI(apiKey: "AIzaSyCLINhuxUKyCH2A2g8BU5urvqAb-zD7BjQ")
+        self.geminiAPI = GeminiAPI(apiKey: Self.loadAPIKey())
         
         super.init()
         setupYOLO()
         setupAR()
         setupAudio()
+        updateQuotaStatus()
     }
     
     func setupAR() {
@@ -85,16 +102,29 @@ class HybridVisionManager: NSObject, ARSessionDelegate, ObservableObject, AVSpee
         }
     }
     
+    func updateQuotaStatus() {
+        quotaStatus = geminiAPI.getRateLimitStatus()
+    }
+    
     // MARK: - ARSession Loop
     func session(_ session: ARSession, didUpdate frame: ARFrame) {
+        // FIX: Throttle frame processing to prevent retention
+        let now = Date()
+        if let lastProcess = lastYoloProcessTime,
+           now.timeIntervalSince(lastProcess) < minimumYoloInterval {
+            return // Skip this frame
+        }
+        
         let pixelBuffer = frame.capturedImage
         
         switch currentMode {
         case .detection:
+            lastYoloProcessTime = now
             runCoreML(pixelBuffer: pixelBuffer)
         case .description:
             break // Idle until voice command
         case .hybrid:
+            lastYoloProcessTime = now
             runCoreML(pixelBuffer: pixelBuffer)
         }
     }
@@ -103,34 +133,45 @@ class HybridVisionManager: NSObject, ARSessionDelegate, ObservableObject, AVSpee
     func runCoreML(pixelBuffer: CVPixelBuffer) {
         guard !isYoloProcessing, let request = yoloRequest else { return }
         isYoloProcessing = true
+        
+        // FIX: Process on background queue and release immediately
         let handler = VNImageRequestHandler(cvPixelBuffer: pixelBuffer, orientation: .right)
-        DispatchQueue.global(qos: .userInteractive).async {
-            try? handler.perform([request])
+        DispatchQueue.global(qos: .userInteractive).async { [weak self] in
+            do {
+                try handler.perform([request])
+            } catch {
+                print("YOLO Error: \(error)")
+            }
+            // Ensure flag is reset even on error
+            DispatchQueue.main.async {
+                self?.isYoloProcessing = false
+            }
         }
     }
     
     func handleYOLO(request: VNRequest) {
-        defer { isYoloProcessing = false }
-        guard let results = request.results as? [VNRecognizedObjectObservation] else { return }
+        guard let results = request.results as? [VNRecognizedObjectObservation] else {
+            return
+        }
         
-        Task {
-            guard let currentFrame = arSession.currentFrame else { return }
-            
-            if currentMode == .detection, let top = results.first?.labels.first {
-                await MainActor.run {
-                    self.debugLog = "Detected: \(top.identifier) (\(Int(top.confidence * 100))%)"
-                }
+        // FIX: Don't capture frame inside async Task - causes retention
+        // Instead, process results immediately
+        if currentMode == .detection, let top = results.first?.labels.first {
+            DispatchQueue.main.async { [weak self] in
+                self?.debugLog = "Detected: \(top.identifier) (\(Int(top.confidence * 100))%)"
+            }
+        }
+        
+        // For hybrid mode, we only track high-confidence detections
+        // and don't need frame reference for every detection
+        if currentMode == .hybrid {
+            let highConfidenceResults = results.filter {
+                ($0.labels.first?.confidence ?? 0) > 0.6
             }
             
-            for observation in results {
-                let label = observation.labels.first?.identifier ?? "unknown"
-                let confidence = observation.labels.first?.confidence ?? 0
-                if confidence > 0.4 {
-                    let boxCenter = CGPoint(x: observation.boundingBox.midX, y: 1 - observation.boundingBox.midY)
-                    if let position = performRaycast(point: boxCenter, frame: currentFrame) {
-                        let id = UUID()
-                        await state.updateObject(id: id, label: label, confidence: confidence, position: position)
-                    }
+            if let top = highConfidenceResults.first?.labels.first {
+                DispatchQueue.main.async { [weak self] in
+                    self?.debugLog = "Tracking: \(top.identifier)"
                 }
             }
         }
@@ -159,34 +200,34 @@ class HybridVisionManager: NSObject, ARSessionDelegate, ObservableObject, AVSpee
         
         recognitionRequest.shouldReportPartialResults = true
         
-        recognitionTask = speechRecognizer?.recognitionTask(with: recognitionRequest) { result, error in
+        recognitionTask = speechRecognizer?.recognitionTask(with: recognitionRequest) { [weak self] result, error in
             var isFinal = false
             if let result = result {
                 DispatchQueue.main.async {
-                    self.spokenText = result.bestTranscription.formattedString
+                    self?.spokenText = result.bestTranscription.formattedString
                 }
                 isFinal = result.isFinal
             }
             
             if error != nil || isFinal {
-                self.audioEngine.stop()
+                self?.audioEngine.stop()
                 inputNode.removeTap(onBus: 0)
-                self.recognitionRequest = nil
-                self.recognitionTask = nil
-                DispatchQueue.main.async { self.isListening = false }
+                self?.recognitionRequest = nil
+                self?.recognitionTask = nil
+                DispatchQueue.main.async { self?.isListening = false }
             }
         }
         
         let recordingFormat = inputNode.outputFormat(forBus: 0)
-        inputNode.installTap(onBus: 0, bufferSize: 1024, format: recordingFormat) { (buffer, when) in
-            self.recognitionRequest?.append(buffer)
+        inputNode.installTap(onBus: 0, bufferSize: 1024, format: recordingFormat) { [weak self] (buffer, when) in
+            self?.recognitionRequest?.append(buffer)
         }
         
         audioEngine.prepare()
         try? audioEngine.start()
         
         isListening = true
-        debugLog = "Listening... Speak now."
+        debugLog = "🎤 Listening... Speak now."
     }
     
     func stopAndAnalyze() {
@@ -196,35 +237,74 @@ class HybridVisionManager: NSObject, ARSessionDelegate, ObservableObject, AVSpee
             isListening = false
         }
         
-        guard let frame = arSession.currentFrame else { return }
-        let promptToUse = spokenText.isEmpty ? "Describe the scene ahead for a blind user." : spokenText
+        // Check if enough time has passed since last Gemini call
+        if let lastCall = lastGeminiCallTime {
+            let timeSinceLastCall = Date().timeIntervalSince(lastCall)
+            if timeSinceLastCall < minimumGeminiInterval {
+                let waitTime = Int(ceil(minimumGeminiInterval - timeSinceLastCall))
+                debugLog = "⏳ Please wait \(waitTime) seconds before next analysis"
+                speakResponse("Please wait \(waitTime) seconds")
+                return
+            }
+        }
+        
+        // FIX: Capture frame once and release immediately
+        guard let frame = arSession.currentFrame else {
+            debugLog = "❌ No camera frame available"
+            return
+        }
+        
+        // Convert to UIImage immediately to release frame
+        guard let uiImage = frame.capturedImage.toUIImage() else {
+            debugLog = "❌ Failed to capture image"
+            return
+        }
+        
+        let promptToUse = spokenText.isEmpty ? "Describe this scene in 2 sentences for a blind person." : spokenText
         
         Task {
-            await analyzeSceneWithGemini(frame: frame, prompt: promptToUse)
+            await analyzeSceneWithGemini(image: uiImage, prompt: promptToUse)
         }
     }
     
     // MARK: - System 2: Gemini
-    func analyzeSceneWithGemini(frame: ARFrame, prompt: String) async {
-        guard !isGeminiProcessing else { return }
-        isGeminiProcessing = true
-        
-        guard let uiImage = frame.capturedImage.toUIImage() else {
-            isGeminiProcessing = false
+    // FIX: Accept UIImage directly instead of ARFrame to prevent retention
+    func analyzeSceneWithGemini(image: UIImage, prompt: String) async {
+        guard !isGeminiProcessing else {
+            await MainActor.run { self.debugLog = "⏳ Analysis already in progress..." }
             return
         }
         
+        isGeminiProcessing = true
+        lastGeminiCallTime = Date()
+        
         synthesizer.stopSpeaking(at: .immediate)
-        await MainActor.run { self.debugLog = "Gemini: Thinking..." }
+        await MainActor.run {
+            self.debugLog = "🔄 Analyzing scene..."
+            self.updateQuotaStatus()
+        }
         
         do {
-            let responseText = try await geminiAPI.generateContent(prompt: prompt, image: uiImage)
+            let responseText = try await geminiAPI.generateContent(prompt: prompt, image: image)
             await state.enrichObject(id: UUID(), description: responseText)
-            await MainActor.run { self.debugLog = "Vue: \(responseText)" }
+            await MainActor.run {
+                self.debugLog = "✅ \(responseText)"
+                self.updateQuotaStatus()
+            }
             speakResponse(responseText)
-        } catch {
-            await MainActor.run { self.debugLog = "Error: \(error.localizedDescription)" }
-            speakResponse("Sorry, I couldn't analyze the scene.")
+        } catch let error as NSError {
+            let errorMessage: String
+            if error.code == 429 {
+                errorMessage = error.localizedDescription
+            } else {
+                errorMessage = "Analysis failed. Please try again."
+            }
+            
+            await MainActor.run {
+                self.debugLog = "❌ \(errorMessage)"
+                self.updateQuotaStatus()
+            }
+            speakResponse(errorMessage)
         }
         
         isGeminiProcessing = false
